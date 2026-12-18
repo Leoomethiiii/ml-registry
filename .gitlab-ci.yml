@@ -1,0 +1,69 @@
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"
+
+image: docker:latest
+services:
+  - docker:dind
+
+stages:
+  - build
+  - package
+  - deploy
+
+variables:
+  MAVEN_OPTS: "-Dmaven.repo.local=$CI_PROJECT_DIR/.m2/repository"
+
+maven-build:
+  stage: build
+  image: eclipse-temurin:21-jdk
+  services:
+    - name: postgres:17
+      alias: postgres
+  cache:
+    key: maven-repo
+    paths:
+      - .m2/repository
+  before_script:
+    - chmod +x mvnw
+  script:
+    - export SPRING_DATASOURCE_URL="jdbc:postgresql://postgres:5432/${POSTGRES_DB}"
+    - export SPRING_DATASOURCE_USERNAME="${POSTGRES_USER}"
+    - export SPRING_DATASOURCE_PASSWORD="${POSTGRES_PASSWORD}"
+    - ./mvnw -B clean package
+  artifacts:
+    paths:
+      - target/ml-registry-0.0.1-SNAPSHOT.jar
+    expire_in: 1 hour
+
+docker-build:
+  stage: package
+  before_script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  script:
+    - docker build -t "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA" .
+    - docker push "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+  after_script:
+    - docker logout "$CI_REGISTRY"
+
+docker-deploy:
+  stage: deploy
+  before_script:
+    - apk add --no-cache curl
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  script:
+    - export APP_IMAGE="$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+    - docker compose pull api
+    - docker compose up -d
+    - |
+      for i in $(seq 1 30); do
+        if curl -sf "http://docker:8080/api/users" > /dev/null; then
+          break
+        fi
+        sleep 2
+      done
+    - docker compose ps
+    - docker compose logs api
+    - curl -vf "http://docker:8080/api/users"
+  after_script:
+    - docker logout "$CI_REGISTRY"
